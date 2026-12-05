@@ -10,6 +10,15 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png">
   <link rel="icon" type="image/png" sizes="16x16" href="/assets/favicon-16.png">
 
+  <!-- Google Analytics (GA4) -->
+  <script async src="https://www.googletagmanager.com/gtag/js?id=G-1PC3L2LGFS"></script>
+  <script>
+    window.dataLayer = window.dataLayer || [];
+    function gtag(){dataLayer.push(arguments);}
+    gtag('js', new Date());
+    gtag('config', 'G-1PC3L2LGFS', { anonymize_ip: true });
+  </script>
+
   <style>
     :root{
       color-scheme: light;
@@ -399,7 +408,7 @@
       Cloudflare sees your public IP to serve this page. Each check may send that IP to
       <a href="https://ipapi.is/" rel="noreferrer">ipapi.is</a> for approximate location and reputation.
       A short-lived Cloudflare cache may retain the lookup result keyed by IP for up to five minutes.
-      No analytics script runs on this page. This check does not test DNS or WebRTC leaks and cannot prove that your VPN protects all traffic.
+      This page uses Google Analytics. This check does not test DNS or WebRTC leaks and cannot prove that your VPN protects all traffic.
     </footer>
   </div>
 
