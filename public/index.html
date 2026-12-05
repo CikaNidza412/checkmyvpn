@@ -10,15 +10,6 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png">
   <link rel="icon" type="image/png" sizes="16x16" href="/assets/favicon-16.png">
 
-  <!-- Google Analytics (GA4) -->
-  <script async src="https://www.googletagmanager.com/gtag/js?id=G-1PC3L2LGFS"></script>
-  <script>
-    window.dataLayer = window.dataLayer || [];
-    function gtag(){dataLayer.push(arguments);}
-    gtag('js', new Date());
-    gtag('config', 'G-1PC3L2LGFS', { anonymize_ip: true });
-  </script>
-
   <style>
     :root{
       color-scheme: light;
@@ -93,6 +84,13 @@
     .pill.good{ border-color:#bbf7d0; background:#f0fdf4; }
 
     .actions{ margin-top:14px; }
+    .btn:disabled,.linkbtn:disabled{ opacity:.55; cursor:not-allowed; }
+    .auto-option{ display:block; margin:12px 0; text-align:center; font-size:14px; }
+    .comparison{ border:1px solid #e5e7eb; border-radius:12px; padding:12px; margin-top:14px; }
+    .comparison h2{ margin:0 0 5px; font-size:16px; }
+    .comparison p{ margin:6px 0; font-size:14px; overflow-wrap:anywhere; }
+    .value{ overflow-wrap:anywhere; }
+    @media (prefers-reduced-motion:reduce){ .card.pulse,.ipChangeToast .dot{animation:none} .ipChangeToast{transition:none} }
     .btn{
       width:100%;
       border:0;
@@ -333,8 +331,8 @@
                onerror="this.style.display='none'; this.parentElement.textContent='UN'; this.parentElement.style.fontWeight='900'; this.parentElement.style.color='#2563eb';">
         </div>
         <h1>Uncle Nick’s Network — Check My VPN</h1>
-        <div class="livePill" id="livePill" title="Auto-refresh checks your IP periodically.">
-          <span class="miniDot"></span><span>Live</span><span class="muted" id="liveMeta">—</span>
+        <div class="livePill" id="livePill" title="Automatic checks are optional and only run in a visible tab.">
+          <span class="miniDot"></span><span>Refresh</span><span class="muted" id="liveMeta">—</span>
         </div>
       </div>
 
@@ -365,7 +363,7 @@
           </div>
 
           <div class="item">
-            <div class="label">Country mismatch (Cloudflare vs IP DB)</div>
+            <div class="label">Country comparison (Cloudflare vs ipapi.is)</div>
             <div class="value" id="mismatch">Loading…</div>
           </div>
 
@@ -376,19 +374,32 @@
         </div>
 
         <div class="actions">
-          <button class="btn" id="refresh">Refresh</button>
+          <button class="btn" id="refresh">Check now</button>
+          <label class="auto-option"><input type="checkbox" id="autoRefresh"> Auto-refresh while this tab is visible</label>
           <div class="mini-actions">
             <button class="linkbtn" id="copy">Copy IP</button>
             <button class="linkbtn" id="copyjson">Copy JSON</button>
           </div>
-          <div class="status" id="status">No logs. Analytics are aggregated only.</div>
+          <div class="status" id="status" role="status">Checking your public IP…</div>
+          <section class="comparison" aria-labelledby="comparisonTitle">
+            <h2 id="comparisonTitle">Compare before and after</h2>
+            <p>Save your current public IP, then connect or disconnect your VPN and check again. The saved IP stays in this tab’s memory until you clear it or leave the page.</p>
+            <div class="mini-actions">
+              <button class="linkbtn" id="saveBaseline" disabled>Save current IP as baseline</button>
+              <button class="linkbtn" id="clearBaseline" disabled>Clear baseline</button>
+            </div>
+            <p id="comparisonResult" role="status">No baseline saved.</p>
+          </section>
         </div>
       </div>
     </div>
 
     <footer>
       <div class="footer-strong">© 2026 Uncle Nick’s Network</div>
-      Privacy: No logs, no tracking (server-side). Analytics: aggregated metrics only.
+      Cloudflare sees your public IP to serve this page. Each check may send that IP to
+      <a href="https://ipapi.is/" rel="noreferrer">ipapi.is</a> for approximate location and reputation.
+      A short-lived Cloudflare cache may retain the lookup result keyed by IP for up to five minutes.
+      No analytics script runs on this page. This check does not test DNS or WebRTC leaks and cannot prove that your VPN protects all traffic.
     </footer>
   </div>
 
@@ -418,10 +429,22 @@
 <script>
   const $ = (id) => document.getElementById(id);
 
-  const AUTO_REFRESH_MS = 6000; // 6000–15000 is a good range
-  let autoTimer = null;
+  const AUTO_INTERVAL = 30000;
+  let autoTimer;
   let inFlight = false;
-  let lastFingerprint = null;
+  let lastSeenIp = null;
+  let current = null;
+  let baselineIp = null;
+  let consecutiveFailures = 0;
+  let rateLimitedUntil = 0;
+  const flagLabels = {
+    is_vpn: "VPN reputation",
+    is_proxy: "Proxy reputation",
+    is_tor: "Tor exit",
+    is_datacenter: "Datacenter network",
+    is_abuser: "Abuse reputation (not a VPN signal)",
+    cloudflare_anonymous_proxy: "Cloudflare anonymous proxy signal"
+  };
 
   function pill(text, kind) {
     const el = document.createElement("span");
@@ -430,152 +453,149 @@
     return el;
   }
 
-  function makeFingerprint(data){
-    const ip = data?.ip || "";
-    const loc = data?.location || "";
-    const asn = data?.asn || "";
-    return [ip, loc, asn].join("|");
-  }
-
-  function showToast(text){
-    const toast = $("ipToast");
-    const toastText = $("ipToastText");
-    if (!toast || !toastText) return;
-
-    toastText.textContent = text;
-    toast.classList.add("show");
-    setTimeout(() => toast.classList.remove("show"), 2400);
-  }
-
-  function pulseCard(){
+  let toastTimer;
+  function showIpChange(ip) {
+    $("ipToastText").textContent = `Public IP changed: ${ip}`;
+    $("ipToast").classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => $("ipToast").classList.remove("show"), 2400);
     const card = document.querySelector(".card");
-    if (!card) return;
     card.classList.remove("pulse");
     void card.offsetWidth;
     card.classList.add("pulse");
   }
 
-  function setLive(on, meta){
-    const pillEl = $("livePill");
-    const metaEl = $("liveMeta");
-    if (!pillEl || !metaEl) return;
-    pillEl.classList.toggle("on", !!on);
-    metaEl.textContent = meta || "—";
+  function paintComparison() {
+    const ip = current?.ip;
+    $("saveBaseline").disabled = !ip || inFlight;
+    $("clearBaseline").disabled = !baselineIp;
+    $("copy").disabled = !ip || inFlight;
+    $("copyjson").disabled = !current || inFlight;
+    $("comparisonResult").textContent = !baselineIp ? "No baseline saved."
+      : !ip ? `Baseline: ${baselineIp}. Current public IP is unavailable.`
+      : ip === baselineIp ? `Unchanged: ${baselineIp}. This does not establish VPN status.`
+      : `Changed: ${baselineIp} → ${ip}. This does not prove that all traffic is protected.`;
   }
 
-  async function load({ silent = false } = {}) {
+  function paintResults(data) {
+    $("ip").textContent = data?.ip || "Unavailable";
+    $("loc").textContent = data?.location || "Unknown";
+    $("asn").textContent = data?.asn || "Unknown";
+    $("source").textContent = data?.source || "Unavailable";
+    const status = data?.verdict?.status;
+    $("verdict").textContent = status === "signal" ? "VPN, proxy, Tor or datacenter signal found"
+      : status === "no_known_signal" ? "No known VPN or proxy signal" : "Inconclusive";
+    const pills = $("pills");
+    pills.replaceChildren();
+    for (const [key, label] of Object.entries(flagLabels)) {
+      if (data?.flags?.[key] === true || data?.verdict?.reasons?.includes(key)) {
+        pills.appendChild(pill(label, key === "is_abuser" ? "" : "bad"));
+      }
+    }
+    const countries = data?.countryComparison;
+    $("mismatch").textContent = countries?.status === "mismatch"
+      ? `Different: ${countries.cloudflareCountry} vs ${countries.ipapiCountry}`
+      : countries?.status === "match" ? "Both sources agree" : "Not enough comparable data";
+  }
+
+  function scheduleAuto() {
+    clearTimeout(autoTimer);
+    const enabled = $("autoRefresh").checked;
+    const active = enabled && !document.hidden;
+    $("livePill").classList.toggle("on", active);
+    if (!active) {
+      $("liveMeta").textContent = enabled ? "paused" : "manual";
+      return;
+    }
+    if (inFlight) {
+      $("liveMeta").textContent = "checking…";
+      return;
+    }
+    const backoff = AUTO_INTERVAL * 2 ** Math.min(consecutiveFailures, 4);
+    const delay = Math.max(backoff, rateLimitedUntil - Date.now());
+    $("liveMeta").textContent = delay > AUTO_INTERVAL ? `retry in ${Math.ceil(delay / 1000)}s` : "every 30s";
+    autoTimer = setTimeout(() => { if (!document.hidden && $("autoRefresh").checked) load(); }, delay);
+  }
+
+  async function load() {
     if (inFlight) return;
     inFlight = true;
-
-    if (!silent){
-      $("refresh").disabled = true;
-      $("status").textContent = "Fetching…";
-      ["ip","loc","asn","verdict","mismatch","source"].forEach(k => $(k).textContent = "Loading…");
-      $("pills").innerHTML = "";
-    } else {
-      setLive(true, "checking…");
-    }
-
+    $("refresh").disabled = true;
+    $("status").textContent = "Checking…";
+    scheduleAuto();
+    paintComparison();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
     try {
-      const res = await fetch(`/api/ip?ts=${Date.now()}`, {
+      const res = await fetch("/api/ip", {
         cache: "no-store",
-        headers: { "Accept": "application/json" }
+        headers: { Accept: "application/json" },
+        signal: controller.signal
       });
-      if (!res.ok) throw new Error("API error: " + res.status);
-
+      if (!res.ok) throw new Error("Lookup failed");
       const data = await res.json();
-      window.__lastJson = data;
-
-      $("ip").textContent = data.ip || "N/A";
-      $("loc").textContent = data.location || "N/A";
-      $("asn").textContent = data.asn || "N/A";
-      $("source").textContent = data.source || "N/A";
-
-      const vpnLikely = !!data?.verdict?.vpnLikely;
-      $("verdict").textContent = vpnLikely ? "Likely VPN / Proxy / Datacenter" : "No strong signal";
-
-      const pillsEl = $("pills");
-      pillsEl.innerHTML = "";
-      const flags = data.flags || {};
-      const reasons = data?.verdict?.reasons || [];
-
-      if (vpnLikely) pillsEl.appendChild(pill("VPN check: FLAGGED", "bad"));
-      else pillsEl.appendChild(pill("VPN check: OK", "good"));
-
-      if (flags.is_vpn) pillsEl.appendChild(pill("is_vpn", "bad"));
-      if (flags.is_proxy) pillsEl.appendChild(pill("is_proxy", "bad"));
-      if (flags.is_tor) pillsEl.appendChild(pill("is_tor", "bad"));
-      if (flags.is_datacenter) pillsEl.appendChild(pill("is_datacenter", "bad"));
-      if (flags.is_abuser) pillsEl.appendChild(pill("is_abuser", "bad"));
-
-      if (!flags.is_vpn && !flags.is_proxy && !flags.is_tor && !flags.is_datacenter && !flags.is_abuser) {
-        pillsEl.appendChild(pill("no flags", "good"));
+      if (!data?.ok) throw new Error("Invalid lookup");
+      current = data;
+      paintResults(data);
+      const result = data.ipapi?.status;
+      if (result === "rate_limited") rateLimitedUntil = Date.now() + 300000;
+      else if (result === "ok") rateLimitedUntil = 0;
+      consecutiveFailures = result === "ok" ? 0 : consecutiveFailures + 1;
+      $("status").textContent = !data.ip ? "Could not identify your public IP."
+        : result === "rate_limited" ? "ipapi.is is rate-limiting lookups. Automatic checks will wait."
+        : result !== "ok" ? "ipapi.is lookup unavailable. Showing Cloudflare data where available."
+        : data.verdict?.reasons?.includes("flags_unavailable") ? "This lookup did not include VPN reputation flags."
+        : "Updated. Reputation data can miss VPNs or flag shared networks.";
+      if (data.ip) {
+        if (lastSeenIp && data.ip !== lastSeenIp) showIpChange(data.ip);
+        lastSeenIp = data.ip;
       }
-
-      $("mismatch").textContent = data.countryMismatch
-        ? `${data.countryMismatch.cloudflareCountry} vs ${data.countryMismatch.ipapiCountry}`
-        : "No mismatch detected";
-
-      $("status").textContent = `Updated. Reasons: ${reasons.join(", ")}`;
-
-      const fp = makeFingerprint(data);
-      if (lastFingerprint === null){
-        lastFingerprint = fp;
-      } else if (fp !== lastFingerprint){
-        lastFingerprint = fp;
-        const newIp = data.ip || "unknown";
-        const newLoc = data.location || "unknown location";
-        showToast(`IP changed: ${newIp} • ${newLoc}`);
-        pulseCard();
-      }
-
-      setLive(true, `every ${Math.round(AUTO_REFRESH_MS/1000)}s`);
-
-    } catch (e) {
-      console.error(e);
-      $("status").textContent = "Failed to load. Try again.";
-      window.__lastJson = null;
-      setLive(false, "offline");
+    } catch {
+      current = null;
+      consecutiveFailures++;
+      paintResults(null);
+      $("status").textContent = "Could not complete the check. Try again.";
     } finally {
-      $("refresh").disabled = false;
+      clearTimeout(timeout);
       inFlight = false;
+      $("refresh").disabled = false;
+      paintComparison();
+      scheduleAuto();
     }
   }
 
-  function startAuto(){
-    if (autoTimer) clearInterval(autoTimer);
-    load({ silent: true });
-    autoTimer = setInterval(() => load({ silent: true }), AUTO_REFRESH_MS);
+  $("refresh").addEventListener("click", load);
+  $("autoRefresh").checked = false;
+  $("autoRefresh").addEventListener("change", scheduleAuto);
+  document.addEventListener("visibilitychange", scheduleAuto);
+
+  $("saveBaseline").addEventListener("click", () => {
+    if (!current?.ip || inFlight) return;
+    baselineIp = current.ip;
+    paintComparison();
+  });
+  $("clearBaseline").addEventListener("click", () => {
+    baselineIp = null;
+    paintComparison();
+  });
+  window.addEventListener("pagehide", () => {
+    baselineIp = null;
+    paintComparison();
+    clearTimeout(autoTimer);
+  });
+  window.addEventListener("pageshow", scheduleAuto);
+
+  async function copy(text, label) {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      $("status").textContent = `${label} copied.`;
+    } catch {
+      $("status").textContent = "Copy failed.";
+    }
   }
-
-  $("refresh").addEventListener("click", () => load({ silent: false }));
-
-  $("copy").addEventListener("click", async () => {
-    const ip = $("ip").textContent.trim();
-    if (!ip || ip === "Loading…" || ip === "N/A") return;
-    try {
-      await navigator.clipboard.writeText(ip);
-      $("status").textContent = "IP copied ✅";
-      setTimeout(() => $("status").textContent = "Updated.", 1200);
-    } catch {
-      alert("Copy failed. Select and copy manually.");
-    }
-  });
-
-  $("copyjson").addEventListener("click", async () => {
-    if (!window.__lastJson) return;
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(window.__lastJson, null, 2));
-      $("status").textContent = "JSON copied ✅";
-      setTimeout(() => $("status").textContent = "Updated.", 1200);
-    } catch {
-      alert("Copy failed.");
-    }
-  });
-
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) load({ silent: true });
-  });
+  $("copy").addEventListener("click", () => copy(current?.ip, "IP"));
+  $("copyjson").addEventListener("click", () => copy(current && JSON.stringify(current, null, 2), "JSON"));
 
   (function () {
     const storageKey = "kofiCardDismissed_checkmyvpn";
@@ -603,8 +623,7 @@
     setTimeout(showKofiCard, 5000);
   })();
 
-  load({ silent: false });
-  startAuto();
+  load();
 </script>
 </body>
 </html>
