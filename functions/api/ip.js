@@ -1,250 +1,164 @@
-// functions/api/ip.js
+const SIGNALS = ["is_vpn", "is_proxy", "is_tor", "is_datacenter"];
+const FLAG_KEYS = [...SIGNALS, "is_abuser"];
+const CACHE_SECONDS = 300;
 
-function getClientIp(req) {
-  return (
-    req.headers.get("cf-connecting-ip") ||
-    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-    "unknown"
-  );
+function cleanText(value) {
+  return typeof value === "string" ? value.trim() || null : null;
 }
 
-function json(body, status = 200) {
+function countryCode(value) {
+  const code = cleanText(value)?.toUpperCase();
+  return /^[A-Z]{2}$/.test(code ?? "") && !["XX", "ZZ", "T1", "EU"].includes(code) ? code : null;
+}
+
+function formatLocation({ city, region, country, timezone }) {
+  const places = [city, region, country].filter(Boolean);
+  return places.length ? places.join(", ") + (timezone ? ` (${timezone})` : "") : null;
+}
+
+function formatAsn(number, name) {
+  const value = /^(?:AS)?[0-9]+$/i.test(String(number ?? ""))
+    ? `AS${String(number).replace(/^AS/i, "")}` : null;
+  return [value, cleanText(name)].filter(Boolean).join(" ") || null;
+}
+
+function json(body, cacheControl = "private, no-store, max-age=0") {
   return new Response(JSON.stringify(body), {
-    status,
     headers: {
       "content-type": "application/json; charset=utf-8",
-      "cache-control": "no-store, max-age=0",
-      "pragma": "no-cache",
-      "expires": "0",
+      "cache-control": cacheControl,
     },
   });
 }
 
-async function fetchWithTimeout(url, opts = {}, timeoutMs = 4500) {
-  const controller = new AbortController();
-  const id = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { ...opts, signal: controller.signal });
-    return res;
-  } finally {
-    clearTimeout(id);
+function normalizeIpapi(data) {
+  if (!data || typeof data !== "object" || typeof data.ip !== "string" || data.error || data.is_bogon === true) {
+    return null;
   }
+  const geo = data.location && typeof data.location === "object" ? data.location : data;
+  const asnObj = data.asn && typeof data.asn === "object" ? data.asn : {};
+  const company = data.company && typeof data.company === "object" ? data.company : {};
+  const code = countryCode(geo.country_code) || countryCode(geo.country);
+  const name = cleanText(geo.country);
+  const country = name && !/^(?:unknown|n[/ ]?a|xx|zz|t1|eu)$/i.test(name) ? name : code;
+  return {
+    country,
+    countryCode: code,
+    region: cleanText(geo.region),
+    city: cleanText(geo.city),
+    timezone: cleanText(geo.timezone),
+    asn: cleanText(data.asn) || formatAsn(asnObj.asn, asnObj.org || asnObj.name || company.name) || cleanText(data.company),
+    flags: Object.fromEntries(FLAG_KEYS.map(key => [key, typeof data[key] === "boolean" ? data[key] : null])),
+  };
 }
 
-/*
-  Edge cache:
-  - Cloudflare može da kešira (s-maxage)
-  - Browser nikad ne kešira (no-store)
-*/
-async function cachedJson(request, cacheKeyUrl, ttlSeconds, fetcher) {
-  const cache = caches.default;
-  const cacheKey = new Request(cacheKeyUrl, { method: "GET" });
+function compareCountries(cfCode, provider) {
+  const ipapiCountry = provider?.countryCode || provider?.country;
+  if (!cfCode || !ipapiCountry) return { status: "unknown" };
+  if (provider.countryCode) {
+    return { status: cfCode === provider.countryCode ? "match" : "mismatch", cloudflareCountry: cfCode, ipapiCountry };
+  }
+  // The keyless tier returns names only. Confirm a match when possible, but
+  // don't label alternative English country names a mismatch without two codes.
+  try {
+    const name = new Intl.DisplayNames(["en"], { type: "region" }).of(cfCode);
+    if (name?.toLowerCase() === ipapiCountry.toLowerCase()) {
+      return { status: "match", cloudflareCountry: cfCode, ipapiCountry };
+    }
+  } catch {
+    // Country display names are optional in some runtimes.
+  }
+  return { status: "unknown" };
+}
 
-  const hit = await cache.match(cacheKey);
-  if (hit) {
-    const body = await hit.arrayBuffer();
-    const headers = new Headers(hit.headers);
+function getVerdict(flags, anonymousProxy, lookup) {
+  const reasons = SIGNALS.filter(key => flags[key] === true);
+  if (anonymousProxy) reasons.push("cloudflare_anonymous_proxy");
+  if (reasons.length) return { status: "signal", reasons };
+  if (SIGNALS.every(key => flags[key] === false)) return { status: "no_known_signal", reasons: [] };
+  const reason = lookup === "ok" ? "flags_unavailable" : lookup;
+  return { status: "inconclusive", reasons: [reason] };
+}
 
-    // Nikad ne dozvoli browser cache
-    headers.set("cache-control", "no-store, max-age=0");
-    headers.set("pragma", "no-cache");
-    headers.set("expires", "0");
-
-    return new Response(body, { status: hit.status, headers });
+async function ipapiLookup(ip, apiKey) {
+  const cache = globalThis.caches?.default;
+  const cacheKey = new Request(`https://cache.checkmyvpn.local/ipapi/v2/${apiKey ? "keyed" : "anonymous"}/${encodeURIComponent(ip)}`);
+  try {
+    const hit = await cache?.match(cacheKey);
+    if (hit) return { status: "ok", data: await hit.json() };
+  } catch {
+    // Cloudflare cache is optional, e.g. in a development runtime.
   }
 
-  const fresh = await fetcher();
-  const cloned = fresh.clone();
-  const body = await cloned.arrayBuffer();
-  const headers = new Headers(cloned.headers);
-
-  // Edge cache only
-  headers.set("cache-control", `public, s-maxage=${ttlSeconds}, max-age=0`);
-  headers.set("cdn-cache-control", `public, s-maxage=${ttlSeconds}`);
-  headers.set("cloudflare-cdn-cache-control", `public, s-maxage=${ttlSeconds}`);
-
-  await cache.put(
-    cacheKey,
-    new Response(body, { status: cloned.status, headers })
-  );
-
-  // Browser dobija no-store
-  const outHeaders = new Headers(fresh.headers);
-  outHeaders.set("cache-control", "no-store, max-age=0");
-  outHeaders.set("pragma", "no-cache");
-  outHeaders.set("expires", "0");
-
-  return new Response(await fresh.arrayBuffer(), {
-    status: fresh.status,
-    headers: outHeaders,
-  });
+  const url = new URL("https://api.ipapi.is/");
+  const headers = { accept: "application/json" };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  let normalized;
+  try {
+    const options = { headers, signal: controller.signal };
+    if (apiKey) {
+      options.method = "POST";
+      headers["content-type"] = "application/json";
+      options.body = JSON.stringify({ q: ip, key: apiKey });
+    } else {
+      url.searchParams.set("q", ip);
+    }
+    const response = await fetch(url, options);
+    if (response.status === 429) return { status: "rate_limited" };
+    if (!response.ok) return { status: "lookup_unavailable" };
+    normalized = normalizeIpapi(await response.json());
+    if (!normalized) return { status: "lookup_unavailable" };
+  } catch {
+    return { status: "lookup_unavailable" };
+  } finally {
+    clearTimeout(timer);
+  }
+  try {
+    // Cache only the normalized subset, without raw upstream data or the key.
+    await cache?.put(cacheKey, json(normalized, `public, max-age=${CACHE_SECONDS}`));
+  } catch {
+    // A cache outage must not discard a valid lookup.
+  }
+  return { status: "ok", data: normalized };
 }
 
 export async function onRequest(context) {
-  const req = context.request;
-  const cf = req.cf || {};
-  const ip = getClientIp(req);
-
-  const cfLocationParts = [cf.city, cf.region, cf.country]
-    .filter(Boolean)
-    .join(", ");
-
-  const cfLocation = cf.timezone
-    ? `${cfLocationParts} (${cf.timezone})`
-    : cfLocationParts || "unknown";
-
-  const baseline = {
-    ip,
-    source: "cloudflare",
-    location: cfLocation,
-    country: cf.country || null,
-    region: cf.region || null,
-    city: cf.city || null,
-    timezone: cf.timezone || null,
-    asn: cf.asn || null,
-    asOrganization: cf.asOrganization || null,
-    security: {
-      isAnonymousProxy: !!cf.isAnonymousProxy,
-    },
+  const request = context.request;
+  const cf = request.cf || {};
+  const ip = cleanText(request.headers.get("cf-connecting-ip"));
+  const cfCountry = countryCode(cf.country);
+  const fallback = {
+    country: cfCountry,
+    region: cleanText(cf.region),
+    city: cleanText(cf.city),
+    timezone: cleanText(cf.timezone),
   };
+  const result = ip
+    ? await ipapiLookup(ip, context.env?.IPAPI_KEY)
+    : { status: "ip_unknown" };
+  const provider = result.data;
+  const flags = provider?.flags || Object.fromEntries(FLAG_KEYS.map(key => [key, null]));
+  const countryComparison = compareCountries(cfCountry, provider);
+  const verdict = getVerdict(flags, ip && cf.isAnonymousProxy === true, result.status);
+  // Avoid making a location from different sources look like one record.
+  const primary = provider && [provider.city, provider.region, provider.country].some(Boolean)
+    ? provider : fallback;
 
-  if (!ip || ip === "unknown") {
-    return json({
-      ok: true,
-      ...baseline,
-      verdict: {
-        vpnLikely: false,
-        reasons: ["IP unknown"],
-      },
-    });
-  }
-
-  const apiKey = context.env?.IPAPI_KEY || "";
-  const url = new URL("https://api.ipapi.is");
-  url.searchParams.set("q", ip);
-  if (apiKey) url.searchParams.set("key", apiKey);
-
-  const cacheKeyUrl = `https://cache.checkmyvpn.local/ipapi?q=${encodeURIComponent(ip)}`;
-
-  try {
-    const res = await cachedJson(req, cacheKeyUrl, 300, async () => {
-      return fetchWithTimeout(url.toString(), {
-        headers: { accept: "application/json" },
-      });
-    });
-
-    if (!res.ok) {
-      const reasons = [];
-      if (baseline.security.isAnonymousProxy) reasons.push("cloudflare: isAnonymousProxy");
-      if (!reasons.length) reasons.push("ipapi unavailable");
-
-      return json({
-        ok: true,
-        ...baseline,
-        ipapi: { ok: false, status: res.status },
-        verdict: {
-          vpnLikely: baseline.security.isAnonymousProxy,
-          reasons,
-        },
-      });
-    }
-
-    const data = await res.json();
-
-    const geo = data.location || {};
-    const asnObj = data.asn || {};
-    const company = data.company || {};
-    const sec = data.security || {};
-
-    const country = geo.country_code || geo.country || null;
-    const region = geo.region || null;
-    const city = geo.city || null;
-    const timezone = geo.timezone || null;
-
-    const locationParts = [city, region, country]
-      .filter(Boolean)
-      .join(", ") || "unknown";
-
-    const location = timezone
-      ? `${locationParts} (${timezone})`
-      : locationParts;
-
-    const asnNumber = asnObj.asn ? `AS${asnObj.asn}` : "";
-    const asnName = asnObj.org || asnObj.name || company.name || "";
-    const asnType = company.type || asnObj.type || "";
-    const asnStr = [asnNumber, asnName]
-      .filter(Boolean)
-      .join(" ")
-      .trim() || "unknown";
-
-    const flags = {
-      is_vpn: !!sec.is_vpn,
-      is_proxy: !!sec.is_proxy,
-      is_tor: !!sec.is_tor,
-      is_datacenter: !!sec.is_datacenter,
-      is_abuser: !!sec.is_abuser,
-    };
-
-    const vpnLikely =
-      flags.is_vpn ||
-      flags.is_proxy ||
-      flags.is_tor ||
-      flags.is_datacenter ||
-      baseline.security.isAnonymousProxy;
-
-    const reasons = [];
-    if (flags.is_vpn) reasons.push("ipapi: is_vpn");
-    if (flags.is_proxy) reasons.push("ipapi: is_proxy");
-    if (flags.is_tor) reasons.push("ipapi: is_tor");
-    if (flags.is_datacenter) reasons.push("ipapi: is_datacenter");
-    if (flags.is_abuser) reasons.push("ipapi: is_abuser");
-    if (baseline.security.isAnonymousProxy) reasons.push("cloudflare: isAnonymousProxy");
-    if (!reasons.length) reasons.push("no strong signal");
-
-    const mismatch =
-      (baseline.country && country && baseline.country !== country)
-        ? { cloudflareCountry: baseline.country, ipapiCountry: country }
-        : null;
-
-    return json({
-      ok: true,
-      ip,
-      source: "ipapi+cloudflare",
-      location,
-      country,
-      region,
-      city,
-      timezone,
-      asn: asnStr,
-      asnType: asnType || null,
-      flags,
-      countryMismatch: mismatch,
-      cloudflare: {
-        location: baseline.location,
-        country: baseline.country,
-        asn: baseline.asOrganization
-          ? `AS${baseline.asn} ${baseline.asOrganization}`
-          : baseline.asn,
-      },
-      verdict: {
-        vpnLikely,
-        reasons,
-      },
-    });
-
-  } catch (e) {
-    const reasons = [];
-    if (baseline.security.isAnonymousProxy) reasons.push("cloudflare: isAnonymousProxy");
-    if (!reasons.length) reasons.push("ipapi fetch failed");
-
-    return json({
-      ok: true,
-      ...baseline,
-      ipapi: { ok: false, error: "fetch_failed" },
-      verdict: {
-        vpnLikely: baseline.security.isAnonymousProxy,
-        reasons,
-      },
-    });
-  }
+  return json({
+    ok: true,
+    ip,
+    source: provider ? "ipapi.is + Cloudflare" : ip ? "Cloudflare only" : null,
+    ...Object.fromEntries(["country", "region", "city", "timezone"].map(key => [key, primary[key]])),
+    location: formatLocation(primary),
+    asn: provider?.asn || formatAsn(cf.asn, cf.asOrganization),
+    flags,
+    ipapi: { status: result.status, ok: result.status === "ok" },
+    countryMismatch: countryComparison.status === "mismatch" ? {
+      cloudflareCountry: countryComparison.cloudflareCountry,
+      ipapiCountry: countryComparison.ipapiCountry,
+    } : null,
+    countryComparison,
+    verdict: { ...verdict, vpnLikely: verdict.status === "inconclusive" ? null : verdict.status === "signal" },
+  });
 }
